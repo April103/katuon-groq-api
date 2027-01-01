@@ -1,49 +1,83 @@
 import Groq from "groq-sdk";
 
-const groq = new Groq({
-    apiKey: process.env.GROQ_API_KEY
-});
+const MAX_MESSAGE_LENGTH = 8000;
+const GROQ_TIMEOUT_MS = 20000;
 
-export default async function handler(req, res) {
-    if (req.method !== "POST") {
-        return res.status(405).json({
-            error: "Method not allowed"
-        });
+class MissingApiKeyError extends Error {}
+
+function getGroqClient() {
+    const apiKey = process.env.GROQ_API_KEY;
+    if (!apiKey) {
+        throw new MissingApiKeyError();
     }
 
-    try {
-        const { message } = req.body || {};
+    return new Groq({
+        apiKey,
+        timeout: GROQ_TIMEOUT_MS,
+        maxRetries: 0
+    });
+}
 
-        if (!message || typeof message !== "string") {
-            return res.status(400).json({
-                error: "Message is required"
+export function createChatHandler(getClient = getGroqClient) {
+    return async function handler(req, res) {
+        if (req.method !== "POST") {
+            res.setHeader("Allow", "POST");
+            return res.status(405).json({ error: "Method not allowed." });
+        }
+
+        const message = req.body && typeof req.body === "object" && !Array.isArray(req.body)
+            ? req.body.message
+            : undefined;
+
+        if (typeof message !== "string" || !message.trim()) {
+            return res.status(400).json({ error: "A non-empty message is required." });
+        }
+
+        if (message.length > MAX_MESSAGE_LENGTH) {
+            return res.status(413).json({
+                error: `Message must be ${MAX_MESSAGE_LENGTH} characters or fewer.`
             });
         }
 
-        const completion = await groq.chat.completions.create({
-            model: "openai/gpt-oss-120b",
-            messages: [
-                {
-                    role: "system",
-                    content: "You are KaTuon AI, a friendly student learning assistant. Answer in simple English. Use Bisaya when helpful."
-                },
-                {
-                    role: "user",
-                    content: message
-                }
-            ],
-            max_completion_tokens: 500
-        });
+        try {
+            const groq = getClient();
+            const completion = await groq.chat.completions.create({
+                model: "openai/gpt-oss-120b",
+                messages: [
+                    {
+                        role: "system",
+                        content: "You are KaTuon AI, a friendly student learning assistant. Use simple English, and respond in Bisaya when the student uses or asks for it. Explain programming concepts clearly with useful examples. Help students make reviewers, flashcards, and practice quizzes. Be accurate and educational; do not make up facts. If you are unsure, say so and explain what should be checked."
+                    },
+                    { role: "user", content: message.trim() }
+                ],
+                max_completion_tokens: 500
+            });
 
-        return res.status(200).json({
-            reply: completion.choices[0].message.content
-        });
+            const reply = completion.choices?.[0]?.message?.content;
+            if (typeof reply !== "string") {
+                console.error("Groq returned an invalid chat completion.");
+                return res.status(502).json({ error: "Unable to generate a response right now." });
+            }
 
-    } catch (error) {
-        console.error(error);
+            return res.status(200).json({ reply });
+        } catch (error) {
+            if (error instanceof MissingApiKeyError) {
+                return res.status(503).json({ error: "AI service is not configured." });
+            }
 
-        return res.status(500).json({
-            error: "KaTuon AI is temporarily unavailable."
-        });
-    }
+            if (error?.name === "APIConnectionTimeoutError") {
+                return res.status(504).json({ error: "AI service timed out. Please try again." });
+            }
+
+            if (error?.status === 429) {
+                return res.status(429).json({ error: "AI service is busy. Please try again shortly." });
+            }
+
+            const status = Number.isInteger(error?.status) ? error.status : "connection error";
+            console.error("Groq chat request failed:", status);
+            return res.status(502).json({ error: "Unable to generate a response right now." });
+        }
+    };
 }
+
+export default createChatHandler();
