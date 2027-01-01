@@ -14,6 +14,10 @@ function createResponse() {
             this.statusCode = code;
             return this;
         },
+        end() {
+            this.ended = true;
+            return this;
+        },
         json(body) {
             this.body = body;
             return this;
@@ -21,16 +25,71 @@ function createResponse() {
     };
 }
 
-function createRequest(method, body) {
-    return { method, body };
+function createRequest(method, body, origin) {
+    return {
+        method,
+        body,
+        headers: origin === undefined ? {} : { origin }
+    };
 }
 
-test("rejects methods other than POST", async () => {
+test("answers allowed Cordova OPTIONS preflights without calling Groq", async () => {
+    let called = false;
+    const response = createResponse();
+    await createChatHandler(() => {
+        called = true;
+        throw new Error("Groq must not be called for preflight");
+    })(createRequest("OPTIONS", undefined, "https://localhost"), response);
+
+    assert.equal(response.statusCode, 204);
+    assert.equal(response.ended, true);
+    assert.equal(response.body, undefined);
+    assert.equal(response.headers["Access-Control-Allow-Origin"], "https://localhost");
+    assert.equal(response.headers["Access-Control-Allow-Methods"], "POST, OPTIONS");
+    assert.equal(response.headers["Access-Control-Allow-Headers"], "Content-Type");
+    assert.equal(response.headers.Vary, "Origin");
+    assert.equal(called, false);
+});
+
+test("rejects untrusted and null origins without granting CORS access", async (t) => {
+    for (const origin of ["https://attacker.example", "null"]) {
+        await t.test(origin, async () => {
+            let called = false;
+            const response = createResponse();
+            await createChatHandler(() => {
+                called = true;
+                throw new Error("Groq must not be called for a rejected origin");
+            })(createRequest("OPTIONS", undefined, origin), response);
+
+            assert.equal(response.statusCode, 403);
+            assert.deepEqual(response.body, { error: "Origin not allowed." });
+            assert.equal(response.headers["Access-Control-Allow-Origin"], undefined);
+            assert.equal(response.headers.Vary, "Origin");
+            assert.equal(called, false);
+        });
+    }
+});
+
+test("rejects methods other than POST and OPTIONS", async () => {
     const response = createResponse();
     await createChatHandler()(createRequest("GET"), response);
 
     assert.equal(response.statusCode, 405);
-    assert.equal(response.headers.Allow, "POST");
+    assert.equal(response.headers.Allow, "POST, OPTIONS");
+});
+
+test("rejects untrusted origins on normal POST requests before calling Groq", async () => {
+    let called = false;
+    const response = createResponse();
+    await createChatHandler(() => {
+        called = true;
+        throw new Error("Groq must not be called for a rejected origin");
+    })(createRequest("POST", { message: "Hi" }, "https://attacker.example"), response);
+
+    assert.equal(response.statusCode, 403);
+    assert.deepEqual(response.body, { error: "Origin not allowed." });
+    assert.equal(response.headers["Access-Control-Allow-Origin"], undefined);
+    assert.equal(called, false);
 });
 
 test("validates messages without calling Groq", async () => {
@@ -63,10 +122,14 @@ test("returns the assistant reply and uses the requested model", async () => {
     }));
     const response = createResponse();
 
-    await handler(createRequest("POST", { message: "  Hi  " }), response);
+    await handler(createRequest("POST", { message: "  Hi  " }, "https://localhost"), response);
 
     assert.equal(response.statusCode, 200);
     assert.deepEqual(response.body, { reply: "Hello!" });
+    assert.equal(response.headers["Access-Control-Allow-Origin"], "https://localhost");
+    assert.equal(response.headers.Vary, "Origin");
+    assert.equal(response.headers["Access-Control-Allow-Methods"], "POST, OPTIONS");
+    assert.equal(response.headers["Access-Control-Allow-Headers"], "Content-Type");
     assert.equal(request.model, "openai/gpt-oss-120b");
     assert.equal(request.messages[1].content, "Hi");
 });

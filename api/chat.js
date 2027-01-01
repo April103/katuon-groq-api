@@ -2,6 +2,7 @@ import Groq from "groq-sdk";
 
 const MAX_MESSAGE_LENGTH = 8000;
 const GROQ_TIMEOUT_MS = 20000;
+const ALLOWED_ORIGINS = new Set(["https://localhost"]);
 
 class MissingApiKeyError extends Error {}
 
@@ -20,8 +21,25 @@ function getGroqClient() {
 
 export function createChatHandler(getClient = getGroqClient) {
     return async function handler(req, res) {
+        const origin = req.headers?.origin;
+        res.setHeader("Vary", "Origin");
+        res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+        res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+
+        if (origin !== undefined) {
+            if (typeof origin !== "string" || !ALLOWED_ORIGINS.has(origin)) {
+                return res.status(403).json({ error: "Origin not allowed." });
+            }
+
+            res.setHeader("Access-Control-Allow-Origin", origin);
+        }
+
+        if (req.method === "OPTIONS") {
+            return res.status(204).end();
+        }
+
         if (req.method !== "POST") {
-            res.setHeader("Allow", "POST");
+            res.setHeader("Allow", "POST, OPTIONS");
             return res.status(405).json({ error: "Method not allowed." });
         }
 
